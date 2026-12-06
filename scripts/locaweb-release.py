@@ -54,6 +54,23 @@ def package():
     return files
 
 
+def _raise_ftp_error(error):
+    raise error
+
+
+def ftp_step(stage, operation, *args):
+    """Identifica a etapa e o código sem publicar a resposta do servidor."""
+    try:
+        return operation(*args)
+    except (OSError, ftplib.Error) as error:
+        if isinstance(error, ftplib.Error):
+            code = re.match(r"^[1-5][0-9]{2}(?:[\s-]|$)", str(error))
+            detail = "FTP " + code.group(0).strip(" -") if code else type(error).__name__
+        else:
+            detail = type(error).__name__
+        raise ValueError(f"{stage}: {detail}") from None
+
+
 def upload(files):
     names = ("LOCAWEB_FTP_HOST", "LOCAWEB_FTP_USER", "LOCAWEB_FTP_PASSWORD", "LOCAWEB_REMOTE_DIR")
     if missing := [key for key in names if not os.environ.get(key)]:
@@ -66,31 +83,31 @@ def upload(files):
     context = ssl.create_default_context()
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     with ftplib.FTP_TLS(context=context, timeout=35) as ftp:
-        ftp.connect(host, 21)
-        ftp.auth()
-        ftp.login(user, password)
-        ftp.prot_p()
-        ftp.cwd(dest)  # A raiz remota deve existir; nunca é criada pelo script.
-        base = ftp.pwd()
+        ftp_step("Conectar na porta 21", ftp.connect, host, 21)
+        ftp_step("Negociar TLS", ftp.auth)
+        ftp_step("Autenticar com o usuário FTP", ftp.login, user, password)
+        ftp_step("Proteger o canal de dados", ftp.prot_p)
+        ftp_step("Abrir o diretório público", ftp.cwd, dest)  # A raiz remota deve existir; nunca é criada pelo script.
+        base = ftp_step("Consultar o diretório público", ftp.pwd)
         for file in files:
             rel = file.relative_to(ROOT)
-            ftp.cwd(base)
+            ftp_step("Voltar ao diretório público", ftp.cwd, base)
             for name in rel.parts[:-1]:
                 try:
                     ftp.cwd(name)
                 except ftplib.error_perm as error:
                     if not str(error).startswith("550"):
-                        raise
+                        ftp_step("Abrir subpasta", _raise_ftp_error, error)
                     try:
                         ftp.mkd(name)
                     except ftplib.error_perm as make_error:
                         if not str(make_error).startswith("550"):
-                            raise
-                    ftp.cwd(name)
+                            ftp_step("Criar subpasta", _raise_ftp_error, make_error)
+                    ftp_step("Abrir subpasta", ftp.cwd, name)
             temporary = ".festdrinks-upload-" + file.name
             with file.open("rb") as content:
-                ftp.storbinary("STOR " + temporary, content)
-            ftp.rename(temporary, file.name)
+                ftp_step("Enviar o arquivo temporário", ftp.storbinary, "STOR " + temporary, content)
+            ftp_step("Renomear o arquivo publicado", ftp.rename, temporary, file.name)
         print(f"Upload concluído: {len(files)} arquivos. Nenhum arquivo remoto foi excluído.")
 
 
